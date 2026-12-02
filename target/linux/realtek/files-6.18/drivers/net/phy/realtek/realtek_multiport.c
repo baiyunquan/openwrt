@@ -7,6 +7,7 @@
 #include <linux/module.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
+#include <linux/ethtool_netlink.h>
 #include <linux/of.h>
 #include <linux/phy.h>
 #include <linux/netdevice.h>
@@ -38,6 +39,16 @@
 #define RTL821X_PAGE_STATE		0x0b80
 #define RTL821X_PAGE_PATCH		0x0b82
 #define RTL821X_MAC_SDS_PAGE(sds, page)	(0x404 + (sds) * 0x20 + (page))
+
+#define RTL_PHYSR			MII_RESV2
+#define RTL_PHYSR_DUPLEX		BIT(3)
+#define RTL_PHYSR_SPEEDL		GENMASK(5, 4)
+#define RTL_PHYSR_SPEEDH		GENMASK(10, 9)
+#define RTL_PHYSR_MASTER		BIT(11)
+#define RTL_PHYSR_SPEED_MASK		(RTL_PHYSR_SPEEDL | RTL_PHYSR_SPEEDH)
+
+#define RTL821X_SRAM_ADDR		0x1b
+#define RTL821X_SRAM_DATA		0x1c
 
 #define RTL821X_PHYCR2			0x19
 #define RTL821X_PHYCR2_PHY_EEE_ENABLE	BIT(5)
@@ -78,16 +89,30 @@ struct rtl8214fc_priv {
 	atomic_t link_down_latched;
 };
 
-static int rtl821x_package_join(struct phy_device *phydev, int ports)
+static int rtl821x_package_join(struct phy_device *phydev, unsigned int ports)
 {
+	struct device *dev = &phydev->mdio.dev;
+	struct device_node *parent __free(device_node) = of_get_parent(dev->of_node);
 	struct rtl821x_shared_priv *shared_priv;
-	int base_addr = phydev->mdio.addr & ~(ports - 1);
+	u32 addr = phydev->mdio.addr;
+	u32 base_addr = addr & ~(ports - 1);
 	int ret;
 
-	ret = devm_phy_package_join(&phydev->mdio.dev, phydev, base_addr,
-				    sizeof(struct rtl821x_shared_priv));
+	if (of_node_name_eq(parent, "ethernet-phy-package")) {
+		ret = of_property_read_u32(parent, "reg", &base_addr);
+		if (ret)
+			return dev_err_probe(dev, ret, "Missing or invalid PHY package reg\n");
+
+		if (base_addr > PHY_MAX_ADDR - ports ||
+		    addr < base_addr || addr - base_addr >= ports)
+			return dev_err_probe(dev, -EINVAL,
+					     "Invalid %u-port PHY package base %u for PHY %u\n",
+					     ports, base_addr, addr);
+	}
+
+	ret = devm_phy_package_join(dev, phydev, base_addr, sizeof(*shared_priv));
 	if (ret)
-		return ret;
+		return dev_err_probe(dev, ret, "Failed to join PHY package\n");
 
 	shared_priv = phy_package_get_priv(phydev);
 	shared_priv->base_addr = base_addr;
@@ -865,43 +890,55 @@ static int rtl821x_config_init(struct phy_device *phydev)
 
 static int rtl8218e_config_init(struct phy_device *phydev)
 {
-	int oldpage, oldxpage;
+	int oldpage, oldxpage, val;
 	bool is_xsgmii;
 
 	rtl821x_config_init(phydev);
 
-	if (phydev->mdio.addr % 8)
-		return 0;
+	phy_lock_mdio_bus(phydev);
+	if (!phy_package_init_once(phydev))
+		goto unlock;
 
-	oldpage = phy_read(phydev, RTL821x_PAGE_SELECT);
-	oldxpage = phy_read(phydev, RTL821x_EXT_PAGE_SELECT);
+	oldpage = __phy_package_read(phydev, 0, RTL821x_PAGE_SELECT);
+	oldxpage = __phy_package_read(phydev, 0, RTL821x_EXT_PAGE_SELECT);
 
-	phy_write(phydev, RTL821x_EXT_PAGE_SELECT, 0x8);
-	is_xsgmii = (phy_read_paged(phydev, 0x260, 0x12) & 0xf0) == 0xb0;
+	__phy_package_write(phydev, 0, RTL821x_EXT_PAGE_SELECT, RTL821X_MEDIA_PAGE_INTERNAL);
+	__phy_package_write(phydev, 0, RTL821x_PAGE_SELECT, 0x260);
+	is_xsgmii = (__phy_package_read(phydev, 0, 0x12) & 0xf0) == 0xb0;
 
-	/* QSGMII configuration is not currently supported. */
+	/* QSGMII configuration is currently not supported. */
 	if (!is_xsgmii)
 		goto restore;
 
 	/* Apply the minimal vendor XSGMII configuration, undocumented magic. */
-	phy_write_paged(phydev, 0x4b8, 0x10, 0x8714);
-	phy_write_paged(phydev, 0x4b8, 0x12, 0x7230);
-	phy_write_paged(phydev, 0x4be, 0x16, 0x1000);
-	phy_write_paged(phydev, 0x4bf, 0x11, 0x7000);
-	phy_write_paged(phydev, 0x4bf, 0x16, 0x0042);
-	phy_write_paged(phydev, 0x4ba, 0x14, 0x9d04);
+	__phy_package_write(phydev, 0, RTL821x_PAGE_SELECT, 0x4b8);
+	__phy_package_write(phydev, 0, 0x10, 0x8714);
+	__phy_package_write(phydev, 0, 0x12, 0x7230);
+	__phy_package_write(phydev, 0, RTL821x_PAGE_SELECT, 0x4be);
+	__phy_package_write(phydev, 0, 0x16, 0x1000);
+	__phy_package_write(phydev, 0, RTL821x_PAGE_SELECT, 0x4bf);
+	__phy_package_write(phydev, 0, 0x11, 0x7000);
+	__phy_package_write(phydev, 0, 0x16, 0x0042);
+	__phy_package_write(phydev, 0, RTL821x_PAGE_SELECT, 0x4ba);
+	__phy_package_write(phydev, 0, 0x14, 0x9d04);
 
 	/* Reset SerDes 0. */
-	phy_write_paged(phydev, 0x400, 0x10, 0x1700);
-	phy_write_paged(phydev, 0x400, 0x10, 0x1703);
+	__phy_package_write(phydev, 0, RTL821x_PAGE_SELECT, 0x400);
+	__phy_package_write(phydev, 0, 0x10, 0x1700);
+	__phy_package_write(phydev, 0, 0x10, 0x1703);
 
 	/* Disable XSGMII autonegotiation on both MAC-side channel groups. */
-	phy_modify_paged(phydev, 0x400, 0x12, GENMASK(9, 8), BIT(8));
-	phy_modify_paged(phydev, 0x500, 0x12, GENMASK(9, 8), BIT(8));
+	val = __phy_package_read(phydev, 0, 0x12);
+	__phy_package_write(phydev, 0, 0x12, (val & ~GENMASK(9, 8)) | BIT(8));
+	__phy_package_write(phydev, 0, RTL821x_PAGE_SELECT, 0x500);
+	val = __phy_package_read(phydev, 0, 0x12);
+	__phy_package_write(phydev, 0, 0x12, (val & ~GENMASK(9, 8)) | BIT(8));
 
 restore:
-	phy_write(phydev, RTL821x_EXT_PAGE_SELECT, oldxpage);
-	phy_write(phydev, RTL821x_PAGE_SELECT, oldpage);
+	__phy_package_write(phydev, 0, RTL821x_EXT_PAGE_SELECT, oldxpage);
+	__phy_package_write(phydev, 0, RTL821x_PAGE_SELECT, oldpage);
+unlock:
+	phy_unlock_mdio_bus(phydev);
 
 	return 0;
 }
@@ -1084,6 +1121,208 @@ static int rtl8214fc_phy_probe(struct phy_device *phydev)
 	return phy_sfp_probe(phydev, &rtl8214fc_sfp_ops);
 }
 
+/* rtlgen_decode_physr() and rtlgen_read_status() are copies from realtek_main.c */
+static void rtlgen_decode_physr(struct phy_device *phydev, int val)
+{
+	/* bit 3
+	 * 0: Half Duplex
+	 * 1: Full Duplex
+	 */
+	if (val & RTL_PHYSR_DUPLEX)
+		phydev->duplex = DUPLEX_FULL;
+	else
+		phydev->duplex = DUPLEX_HALF;
+
+	switch (val & RTL_PHYSR_SPEED_MASK) {
+	case 0x0000:
+		phydev->speed = SPEED_10;
+		break;
+	case 0x0010:
+		phydev->speed = SPEED_100;
+		break;
+	case 0x0020:
+		phydev->speed = SPEED_1000;
+		break;
+	case 0x0200:
+		phydev->speed = SPEED_10000;
+		break;
+	case 0x0210:
+		phydev->speed = SPEED_2500;
+		break;
+	case 0x0220:
+		phydev->speed = SPEED_5000;
+		break;
+	default:
+		break;
+	}
+
+	/* bit 11
+	 * 0: Slave Mode
+	 * 1: Master Mode
+	 */
+	if (phydev->speed >= 1000) {
+		if (val & RTL_PHYSR_MASTER)
+			phydev->master_slave_state = MASTER_SLAVE_STATE_MASTER;
+		else
+			phydev->master_slave_state = MASTER_SLAVE_STATE_SLAVE;
+	} else {
+		phydev->master_slave_state = MASTER_SLAVE_STATE_UNSUPPORTED;
+	}
+}
+
+static int rtlgen_read_status(struct phy_device *phydev)
+{
+	int ret, val;
+
+	ret = genphy_read_status(phydev);
+	if (ret < 0)
+		return ret;
+
+	if (!phydev->link)
+		return 0;
+
+	val = phy_read(phydev, RTL_PHYSR);
+	if (val < 0)
+		return val;
+
+	rtlgen_decode_physr(phydev, val);
+
+	return 0;
+}
+
+/*
+ * Cable test (RTCT) of the RTL8218B family, as in the vendor SDK. It only runs with the link down,
+ * so the PHY is forced to 1000/Full without autonegotiation first; phylib restarts
+ * autonegotiation when the test is done.
+ */
+#define RTL821X_RTCT_CTRL		0x11	/* page RTL821X_PAGE_GPHY */
+#define   RTL821X_RTCT_START		BIT(0)
+#define   RTL821X_RTCT_PAIRS		GENMASK(7, 4)
+#define   RTL821X_RTCT_DONE		BIT(15)
+
+/* The status bits are laid out as on the RTL8224 */
+#define RTL821X_RTCT_STATUS(pair)	(0x802a + (pair) * 4)	/* SRAM */
+#define   RTL821X_RTCT_CROSS_SHORT	BIT(7)
+#define   RTL821X_RTCT_PAIR_DONE	BIT(6)
+#define   RTL821X_RTCT_OK		BIT(5)
+#define   RTL821X_RTCT_SHORT		BIT(4)
+#define   RTL821X_RTCT_OPEN		BIT(3)
+#define   RTL821X_RTCT_MISMATCH		GENMASK(2, 1)
+#define RTL821X_RTCT_LENGTH(pair)	(0x802c + (pair) * 4)	/* SRAM */
+#define   RTL821X_RTCT_LENGTH_MASK	GENMASK(13, 0)		/* in units of 1.25 cm */
+
+#define RTL821X_LINK_DOWN_POLL_US	(10 * USEC_PER_MSEC)
+#define RTL821X_LINK_DOWN_TIMEOUT_US	USEC_PER_SEC
+
+static int rtl821x_sram_read(struct phy_device *phydev, u16 addr)
+{
+	int oldpage, ret = 0;
+
+	oldpage = phy_select_page(phydev, RTL821X_PAGE_GPHY);
+	if (oldpage >= 0) {
+		ret = __phy_write(phydev, RTL821X_SRAM_ADDR, addr);
+		if (!ret)
+			ret = __phy_read(phydev, RTL821X_SRAM_DATA);
+	}
+
+	return phy_restore_page(phydev, oldpage, ret);
+}
+
+/* phylib does not restart autonegotiation when the start fails, so BMCR is restored then */
+static int rtl821x_cable_test_start(struct phy_device *phydev)
+{
+	int bmcr, bmsr, ret;
+
+	bmcr = phy_read(phydev, MII_BMCR);
+	if (bmcr < 0)
+		return bmcr;
+
+	ret = phy_write(phydev, MII_BMCR, (bmcr & ~(BMCR_ANENABLE | BMCR_SPEED100 | BMCR_SPEED10)) |
+			BMCR_SPEED1000 | BMCR_FULLDPLX);
+	if (ret)
+		return ret;
+
+	ret = phy_read_poll_timeout(phydev, MII_BMSR, bmsr, !(bmsr & BMSR_LSTATUS),
+				    RTL821X_LINK_DOWN_POLL_US, RTL821X_LINK_DOWN_TIMEOUT_US, true);
+	if (!ret)
+		ret = phy_modify_paged(phydev, RTL821X_PAGE_GPHY, RTL821X_RTCT_CTRL,
+				       RTL821X_RTCT_DONE, RTL821X_RTCT_START | RTL821X_RTCT_PAIRS);
+	if (ret)
+		phy_write(phydev, MII_BMCR, bmcr);
+
+	return ret;
+}
+
+static int rtl821x_cable_test_result(int status)
+{
+	if (!(status & RTL821X_RTCT_PAIR_DONE))
+		return ETHTOOL_A_CABLE_RESULT_CODE_UNSPEC;
+	if (status & RTL821X_RTCT_SHORT)
+		return ETHTOOL_A_CABLE_RESULT_CODE_SAME_SHORT;
+	if (status & RTL821X_RTCT_CROSS_SHORT)
+		return ETHTOOL_A_CABLE_RESULT_CODE_CROSS_SHORT;
+	if (status & RTL821X_RTCT_OPEN)
+		return ETHTOOL_A_CABLE_RESULT_CODE_OPEN;
+	if (status & RTL821X_RTCT_MISMATCH)
+		return ETHTOOL_A_CABLE_RESULT_CODE_IMPEDANCE_MISMATCH;
+	if (status & RTL821X_RTCT_OK)
+		return ETHTOOL_A_CABLE_RESULT_CODE_OK;
+
+	return ETHTOOL_A_CABLE_RESULT_CODE_UNSPEC;
+}
+
+static int rtl821x_cable_test_report_pair(struct phy_device *phydev, unsigned int pair)
+{
+	int status, length, result, ret;
+
+	status = rtl821x_sram_read(phydev, RTL821X_RTCT_STATUS(pair));
+	if (status < 0)
+		return status;
+
+	result = rtl821x_cable_test_result(status);
+	ret = ethnl_cable_test_result(phydev, pair, result);
+	if (ret || result == ETHTOOL_A_CABLE_RESULT_CODE_OK ||
+	    result == ETHTOOL_A_CABLE_RESULT_CODE_UNSPEC)
+		return ret;
+
+	length = rtl821x_sram_read(phydev, RTL821X_RTCT_LENGTH(pair));
+	if (length < 0)
+		return length;
+
+	return ethnl_cable_test_fault_length(phydev, pair,
+					     FIELD_GET(RTL821X_RTCT_LENGTH_MASK, length) * 5 / 4);
+}
+
+static int rtl821x_cable_test_get_status(struct phy_device *phydev, bool *finished)
+{
+	int ret;
+
+	*finished = false;
+
+	ret = phy_read_paged(phydev, RTL821X_PAGE_GPHY, RTL821X_RTCT_CTRL);
+	if (ret < 0 || !(ret & RTL821X_RTCT_DONE))
+		return min(ret, 0);
+
+	*finished = true;
+
+	for (int pair = ETHTOOL_A_CABLE_PAIR_A; pair <= ETHTOOL_A_CABLE_PAIR_D; pair++) {
+		ret = rtl821x_cable_test_report_pair(phydev, pair);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+/* The test is of the copper side; a combo port must use copper */
+static int rtl8214fc_cable_test_start(struct phy_device *phydev)
+{
+	if (rtl8214fc_media_is_fibre(phydev))
+		return -EOPNOTSUPP;
+
+	return rtl821x_cable_test_start(phydev);
+}
+
 static struct phy_driver rtl83xx_phy_driver[] = {
 	{
 		PHY_ID_MATCH_EXACT(PHY_ID_RTL8214C),
@@ -1111,7 +1350,10 @@ static struct phy_driver rtl83xx_phy_driver[] = {
 	{
 		.match_phy_device = rtl8214fc_match_phy_device,
 		.name		= "Realtek RTL8214FC",
+		.cable_test_get_status = rtl821x_cable_test_get_status,
+		.cable_test_start = rtl8214fc_cable_test_start,
 		.config_aneg	= rtl8214fc_config_aneg,
+		.flags		= PHY_POLL_CABLE_TEST,
 		.get_features	= rtl8214fc_get_features,
 		.get_tunable    = rtl8214fc_get_tunable,
 		.probe		= rtl8214fc_phy_probe,
@@ -1145,6 +1387,7 @@ static struct phy_driver rtl83xx_phy_driver[] = {
 		.probe		= rtl8218x_phy_probe,
 		.read_mmd	= rtl821x_read_mmd,
 		.read_page	= rtl821x_read_page,
+		.read_status	= rtlgen_read_status,
 		.resume		= genphy_resume,
 		.suspend	= genphy_suspend,
 		.write_mmd	= rtl821x_write_mmd,
