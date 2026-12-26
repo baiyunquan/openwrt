@@ -95,6 +95,35 @@ case "$FIRMWARE" in
 		ath11k_patch_mac $(macaddr_add $label_mac 33) 2
 		ath11k_set_macflag
 		;;
+	oppo,ckb01)
+		art=$(find_mtd_chardev "0:art")
+		[ -n "$art" ] || art=$(find_mtd_chardev "0:ART")
+		[ -n "$art" ] || caldata_die "missing CKB01 ART partition"
+		# Verify both reads before exposing the per-unit file to ath11k.
+		(
+			dir=$(mktemp -d "/lib/firmware/$FIRMWARE.XXXXXX") || exit 1
+			trap 'rm -rf "$dir"' EXIT
+			caldata_dd "$art" "$dir/a" 131072 4096 || exit 1
+			caldata_dd "$art" "$dir/b" 131072 4096 || exit 1
+			cmp -s "$dir/a" "$dir/b" || exit 1
+			[ "$(wc -c < "$dir/a")" -eq 131072 ] || exit 1
+			# XOR of all 16-bit words must be 0xffff.
+			hexdump -v -e '1/2 "%u\n"' "$dir/a" | awk '
+				{
+					word = $1
+					for (i = 0; i < 16; i++) {
+						bits[i] += word % 2
+						word = int(word / 2)
+					}
+				}
+				END {
+					if (NR != 65536) exit 1
+					for (i = 0; i < 16; i++)
+						if (bits[i] % 2 != 1) exit 1
+				}' || exit 1
+			mv "$dir/a" "/lib/firmware/$FIRMWARE"
+		) || caldata_die "invalid CKB01 ART calibration"
+		;;
 	prpl,haze|\
 	spectrum,sax1v1k)
 		caldata_extract_mmc "0:ART" 0x1000 0x20000

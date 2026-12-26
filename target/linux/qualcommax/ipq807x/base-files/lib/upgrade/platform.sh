@@ -147,6 +147,11 @@ linksys_mx_pre_upgrade() {
 }
 
 platform_check_image() {
+	if [ "$(board_name)" = "oppo,ckb01" ]; then
+		echo "Replace the USB boot FIT offline. No writable IPQ firmware partition."
+		return 1
+	fi
+
 	return 0;
 }
 
