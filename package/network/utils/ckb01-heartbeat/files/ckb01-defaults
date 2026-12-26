@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+. /lib/functions.sh
+
+[ "$(board_name)" = "oppo,ckb01" ] || exit 0
+
+# Preserve the listener address when netifd takes over loopback from S14.
+uci -q del_list network.loopback.ipaddr='169.254.10.1/32'
+uci -q batch <<'UCI'
+	add_list network.loopback.ipaddr='169.254.10.1/32'
+	set network.sdx55=interface
+	set network.sdx55.device='mhi_swip0'
+	set network.sdx55.proto='static'
+	set network.sdx55.ipaddr='169.254.10.1/24'
+	set network.sdx55.delegate='0'
+	set firewall.ckb01_heartbeat=rule
+	set firewall.ckb01_heartbeat.name='Allow-SDX55-heartbeat'
+	set firewall.ckb01_heartbeat.src='*'
+	set firewall.ckb01_heartbeat.src_ip='169.254.10.2'
+	set firewall.ckb01_heartbeat.dest_ip='169.254.10.1'
+	set firewall.ckb01_heartbeat.proto='tcp'
+	set firewall.ckb01_heartbeat.dest_port='19888'
+	set firewall.ckb01_heartbeat.family='ipv4'
+	set firewall.ckb01_heartbeat.target='ACCEPT'
+UCI
